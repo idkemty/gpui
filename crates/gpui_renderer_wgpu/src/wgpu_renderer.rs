@@ -12,6 +12,8 @@ use parking_lot::Mutex;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::{SmallVec, smallvec};
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::{LazyCell, RefCell};
 use std::num::NonZeroU64;
 use std::ops::{Deref, Range};
@@ -222,6 +224,8 @@ struct WgpuPipelines {
     depth_format: wgpu::TextureFormat,
     dual_source_blending: bool,
     uses_texture_instance_data: bool,
+    #[cfg(test)]
+    shader_modules: Cell<u64>,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -1362,6 +1366,8 @@ impl WgpuPipelines {
             depth_format,
             dual_source_blending: dual_source_blending && device_has_feature,
             uses_texture_instance_data,
+            #[cfg(test)]
+            shader_modules: Cell::new(0),
         }
     }
 
@@ -1510,18 +1516,22 @@ impl WgpuPipelines {
 
         let mut compiled_count = 0u64;
 
+        let shader_source = match (self.uses_texture_instance_data, self.dual_source_blending) {
+            (false, false) => STORAGE_BUFFER_SHADERS,
+            (false, true) => SUBPIXEL_STORAGE_BUFFER_SHADERS,
+            (true, false) => WEBGL_SHADERS,
+            (true, true) => SUBPIXEL_WEBGL_SHADERS,
+        };
+        let shader_module = LazyCell::new(|| {
+            #[cfg(test)]
+            self.shader_modules.set(self.shader_modules.get() + 1);
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("gpui_shaders"),
+                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+            })
+        });
+
         if missing.intersects(PipelineMask::MAIN_SHADERS) {
-            let shader_source = if self.uses_texture_instance_data {
-                WEBGL_SHADERS
-            } else {
-                STORAGE_BUFFER_SHADERS
-            };
-            let shader_module = LazyCell::new(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("gpui_shaders"),
-                    source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-                })
-            });
             let opaque_target = wgpu::ColorTargetState {
                 format: self.surface_format,
                 blend: None,
@@ -1659,17 +1669,6 @@ impl WgpuPipelines {
         }
 
         if missing.contains(PipelineMask::SUBPIXEL_SPRITES) && self.dual_source_blending {
-            let subpixel_shader_source = if self.uses_texture_instance_data {
-                SUBPIXEL_WEBGL_SHADERS
-            } else {
-                SUBPIXEL_STORAGE_BUFFER_SHADERS
-            };
-            let subpixel_module = LazyCell::new(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("gpui_subpixel_shaders"),
-                    source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
-                })
-            });
             let subpixel_blend = wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Src1,
@@ -1696,7 +1695,7 @@ impl WgpuPipelines {
                     write_mask: wgpu::ColorWrites::COLOR,
                 },
                 false,
-                &subpixel_module,
+                &shader_module,
             ));
             self.compiled = self.compiled.union(PipelineMask::SUBPIXEL_SPRITES);
             compiled_count += 1;
@@ -7769,6 +7768,60 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(alternate.2, expected.2);
         second.core.rebuild_pipelines(format, alpha_mode);
         assert!(render(&mut second)? == expected);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_quads_and_subpixel_text_share_one_shader_module() -> anyhow::Result<()> {
+        use gpui::{
+            AtlasKey, FontId, GlyphId, Pixels, PlatformAtlas as _, RenderGlyphParams,
+            TransformationMatrix,
+        };
+
+        let mut renderer = WgpuHeadlessRenderer::with_own_device()?;
+        let tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(1),
+                    font_size: Pixels::from(12.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: true,
+                    dilation: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        device_size(2, 2),
+                        [255u8, 255, 255, 255].repeat(4).into(),
+                    )))
+                },
+            )?
+            .expect("subpixel glyph tile");
+        let background = composite_quad(0.0, 0.0, 64.0, 48.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(background);
+        scene.insert_primitive(SubpixelSprite {
+            order: 1,
+            pad: 0,
+            bounds: composite_quad(0.0, 0.0, 16.0, 16.0).bounds,
+            content_mask: background.content_mask,
+            color: gpui::white(),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
+
+        assert_eq!(image.pixels()[8 * 64 + 8], [255, 255, 255, 255]);
+        assert_eq!(image.pixels()[40 * 64 + 40], [0, 0, 255, 255]);
+        assert_eq!(renderer.core.pipeline_compilations, 3);
+        assert_eq!(renderer.core.resources.pipelines.shader_modules.get(), 1);
         Ok(())
     }
 
